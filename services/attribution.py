@@ -320,10 +320,13 @@ def analyze(model_id, features, target_size, observed_size=None,
     y_hat_ref = m.predict_one(x_ref)
 
     target = float(target_size)
-    total_dev = y_hat - target
+    observed = float(observed_size) if observed_size is not None else None
     param_attr = y_hat - y_hat_ref
     base_offset = y_hat_ref - target
-    model_err = (float(observed_size) - y_hat) if observed_size is not None else None
+    model_err = (observed - y_hat) if observed is not None else None
+    # 总偏差口径：提供实测值时以实测为准，保证 model_err + param_attr + base_offset
+    # 三项之和严格等于 total_deviation；未提供实测值时退为预测值口径。
+    total_dev = (observed - target) if observed is not None else (y_hat - target)
 
     groups, group_info = _collinear_groups(m, dataset_id)
 
@@ -411,8 +414,9 @@ def analyze(model_id, features, target_size, observed_size=None,
         "model_id": model_id,
         "target_size": round(target, 4),
         "predicted_size": round(float(y_hat), 4),
-        "observed_size": round(float(observed_size), 4) if observed_size is not None else None,
+        "observed_size": round(observed, 4) if observed is not None else None,
         "total_deviation": round(float(total_dev), 4),
+        "deviation_basis": "observed" if observed is not None else "predicted",
         "decomposition": {
             "model_error": round(float(model_err), 4) if model_err is not None else None,
             "parameter_attributable": round(float(param_attr), 4),
@@ -433,8 +437,10 @@ def analyze(model_id, features, target_size, observed_size=None,
         "warnings": warnings,
     }
 
-    log.info("归因完成 | model=%s target=%.2f 预测=%.4f | 总偏差=%+.4f "
+    log.info("归因完成 | model=%s target=%.2f 预测=%.4f | 总偏差=%+.4f(基准=%s) "
              "可归因=%+.4f 基准偏移=%+.4f | Top1=%s",
-             model_id, target, y_hat, total_dev, param_attr, base_offset,
+             model_id, target, y_hat, total_dev,
+             "observed" if observed is not None else "predicted",
+             param_attr, base_offset,
              rows[0]["name"] if rows else "-")
     return result
