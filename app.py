@@ -215,7 +215,8 @@ def api_optsearch():
 # 5. 根因分析接口
 #   features: 10 个模型特征  target_size: 标准粒径
 #   observed_size: 可选实测值  reference: auto / {values} / {product}
-#   返回: 偏差三层拆解 + 参数贡献排序 + 共线分组 + 反事实建议
+#   返回: 偏差三层拆解 + 责任最大的前5个参数（含灵敏度）+ 自然语言结论
+#   算法: 积分梯度 IG（唯一归因口径）+ ±5% 扰动灵敏度
 # ============================================================
 @app.route("/rootcause", methods=["POST"])
 def api_rootcause():
@@ -242,9 +243,9 @@ def api_rootcause():
             target_size=target_size,
             observed_size=float(observed) if observed is not None else None,
             reference=body.get("reference"),
-            methods=body.get("methods"),
             top_k=int(body.get("top_k", 5)),
             dataset_id=body.get("dataset_id"),
+            sensitivity_pct=float(body.get("sensitivity_pct", 5.0)),
         )
         return _ok(result)
     except Exception as e:
