@@ -174,7 +174,8 @@ def api_correlation():
 # ============================================================
 # 4. 寻优接口
 #   model_id: 模型ID(缺省取最新)  target_size: 目标粒径
-#   algorithm: weighted|mopso    alpha: 粒径占比
+#   algorithm: weighted|mopso|epsilon    alpha: 粒径占比
+#   tolerance: 仅 epsilon 使用，粒径允许误差(μm)，缺省按 target 1%~4% 多档
 #   params: [{name:英文key, locked:bool, value?, lower?, upper?}]
 #   返回: 推荐参数组合 optimized_parameters + 预测粒径/能耗 (+mopso前沿)
 # ============================================================
@@ -192,6 +193,9 @@ def api_optsearch():
         alpha = float(body.get("alpha", 0.7))
         max_iter = int(body.get("max_iter", 200))
         num_particles = int(body.get("num_particles", 100))
+        # 仅 epsilon(ε-约束+SLSQP) 使用: 粒径允许误差(μm)，不传则按 target 的 1%~4% 多档求解
+        tolerance = body.get("tolerance")
+        tolerance = float(tolerance) if tolerance is not None else None
 
         param_configs = body.get("params")
         if not param_configs or not isinstance(param_configs, list):
@@ -205,6 +209,7 @@ def api_optsearch():
             max_iter=max_iter,
             num_particles=num_particles,
             param_configs=param_configs,
+            tolerance=tolerance,
         )
         return _ok(result, code=200)
     except Exception as e:

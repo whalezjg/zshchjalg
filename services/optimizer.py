@@ -11,6 +11,8 @@ optimizer.py —— 寻优核心（加权粒子群 / 多目标粒子群）
 算法:
     weighted —— 加权粒子群: fitness = α*obj1_norm + (1-α)*obj2_norm
     mopso    —— 多目标粒子群: Pareto 档案 + 拥挤度剪枝，返回前沿解集
+    epsilon  —— ε-约束 + SLSQP: min 预测能耗 s.t. |预测粒径-target| ≤ δ，
+                δ 取 target 的 1%~4% 多档，得到不同容差下的能耗最优解集
 
 对外 params 配置使用英文 key（见 common.PARAM_SCHEMA），
 例如 sic3203 / prc3101 / solid_content / gun_count / viscosity。
@@ -23,6 +25,8 @@ optimizer.py —— 寻优核心（加权粒子群 / 多目标粒子群）
     predicted_particle_size_um / predicted_energy_consumption / pareto_solutions
 """
 import numpy as np
+from scipy.optimize import minimize
+from scipy.stats import qmc
 from services.predictor import RunBundle
 from services.common import PARAM_BY_KEY, MODEL_KEYS
 from services.log_util import get_logger
@@ -33,6 +37,10 @@ W, C1, C2 = 0.5, 2.0, 2.0       # PSO 超参（惯性/个体/全局学习因子�
 DEFAULT_ARCHIVE = 60            # Pareto 档案容量
 EPS = 1e-9
 INT_FEATURE_KEYS = {"gun_count"}  # 离散特征（喷枪数量取整）
+
+# ε-约束法（epsilon）参数
+DELTA_RATIOS = (0.01, 0.02, 0.03, 0.04)  # 粒径容差 = target * ratio
+SQP_STARTS = 8                            # 确定性多起点个数（Sobol 低差异序列）
 
 
 def _round_int_feature(x, keys):
@@ -235,17 +243,146 @@ class ParamSolver:
             best_size, best_energy = self._predict_batch(best_raw.reshape(1, -1))
         return best_raw, float(best_size[0]), float(best_energy[0]), front
 
+    # ---------- 白盒: ε-约束 + SLSQP ----------
+    def _optimize_epsilon(self, alpha, target_size, tolerance=None, max_iter=200):
+        """
+        min 预测能耗
+        s.t. |预测粒径 - target| <= δ 且 lb <= x <= ub
+
+        δ 未指定时按 target 的 1%~4% 生成多档，逐档求解，得到
+        "不同粒径容差下的最低能耗解" 作为近似 Pareto 解集。
+        全过程无随机数（Sobol 采样 scramble=False），结果可复现。
+        """
+        # 只对真正可动的维度做优化
+        free = (~self.fixed) & (self.ub - self.lb > 1e-12)
+        if not free.any():
+            x = self.fixed_val.copy()
+            s, e = self._predict_batch(x.reshape(1, -1))
+            return x, float(s[0]), float(e[0]), None
+
+        lb_f, ub_f = self.lb[free], self.ub[free]
+        idx = np.where(free)[0]
+
+        def to_full(z):
+            x = self.fixed_val.copy() if self.fixed.any() else np.zeros(self.n_features)
+            x[idx] = z
+            return x
+
+        def predict(z):
+            s, e = self._predict_batch(to_full(z).reshape(1, -1))
+            return float(s[0]), float(e[0])
+
+        # 确定性多起点: Sobol 序列 + 区间中点
+        try:
+            sob = qmc.Sobol(d=len(idx), scramble=False)
+            starts = lb_f + sob.random(SQP_STARTS) * (ub_f - lb_f)
+        except Exception:  # 极端情况下退化为均匀网格
+            starts = np.linspace(lb_f, ub_f, SQP_STARTS)
+        starts = np.vstack([starts, (lb_f + ub_f) / 2.0])
+
+        energy_obj = lambda z: predict(z)[1]
+
+        if tolerance is not None:
+            deltas = [float(tolerance)]
+        else:
+            deltas = [float(target_size) * r for r in DELTA_RATIOS]
+
+        solutions = []
+        for delta in deltas:
+            cons = [
+                {"type": "ineq", "fun": lambda z, d=delta: predict(z)[0] - (target_size - d)},
+                {"type": "ineq", "fun": lambda z, d=delta: (target_size + d) - predict(z)[0]},
+            ]
+            best = None
+            for z0 in starts:
+                res = minimize(
+                    energy_obj, z0, method="SLSQP",
+                    bounds=list(zip(lb_f, ub_f)), constraints=cons,
+                    options={"maxiter": int(max_iter), "ftol": 1e-9},
+                )
+                if not res.success:
+                    continue
+                z = res.x
+                s, e = predict(z)
+                # 取整后复核约束，避免整数参数把解推出容差
+                z_snap = self._snap(to_full(z))[idx]
+                s2, e2 = predict(z_snap)
+                if abs(s2 - target_size) <= delta + 1e-6 and e2 <= e + 1e-6:
+                    z, s, e = z_snap, s2, e2
+                if abs(s - target_size) > delta + 1e-6:
+                    continue
+                if best is None or e < best[2]:
+                    best = (z.copy(), s, e)
+            if best is not None:
+                solutions.append(best)
+
+        # 全部不可行时，退化为光滑加权目标（保证有输出）
+        if not solutions:
+            s0 = np.array([predict(z)[0] for z in starts])
+            e0 = np.array([predict(z)[1] for z in starts])
+            e_lo, e_hi = e0.min(), e0.max()
+            span_e = e_hi - e_lo + EPS
+
+            def fallback(z):
+                s, e = predict(z)
+                return (alpha * abs(s - target_size) / max(abs(target_size), EPS)
+                        + (1 - alpha) * (e - e_lo) / span_e)
+
+            best = None
+            for z0 in starts:
+                res = minimize(fallback, z0, method="SLSQP",
+                               bounds=list(zip(lb_f, ub_f)),
+                               options={"maxiter": int(max_iter), "ftol": 1e-9})
+                if best is None or res.fun < best[0]:
+                    best = (res.fun, res.x)
+            z = self._snap(to_full(best[1]))[idx]
+            s, e = predict(z)
+            solutions.append((z, s, e))
+
+        # 组装前沿（结构与其他算法一致，相同解去重）
+        front = []
+        records = []
+        seen = set()
+        for z, s, e in solutions:
+            x_full = self._snap(to_full(z))
+            key = tuple(np.round(x_full, 4))
+            if key in seen:
+                continue
+            seen.add(key)
+            s2, e2 = self._predict_batch(x_full.reshape(1, -1))
+            records.append((x_full, float(s2[0]), float(e2[0])))
+            front.append({
+                "optimized_parameters": x_full.tolist(),
+                "particle_size_um": round(float(s2[0]), 4),
+                "energy_consumption": round(float(e2[0]), 4),
+                "size_error": round(abs(float(s2[0]) - target_size), 4),
+            })
+
+        # 按 alpha 从候选中挑推荐解（与 MOPSO 同一规则）
+        def score(rec):
+            err = abs(rec[1] - target_size)
+            return alpha * err / (err + rec[2] + EPS) + (1 - alpha) * rec[2] / (err + rec[2] + EPS)
+
+        best_raw, best_size, best_energy = min(records, key=score)
+        return best_raw, best_size, best_energy, front
+
     # ---------- 对外接口 ----------
-    def solve(self, algorithm, alpha, target_size, max_iter=200, num_particles=100):
-        if algorithm not in ("weighted", "mopso"):
-            raise ValueError(f"unknown algorithm: {algorithm} (weighted / mopso)")
+    def solve(self, algorithm, alpha, target_size, max_iter=200, num_particles=100,
+              tolerance=None):
+        if algorithm not in ("weighted", "mopso", "epsilon"):
+            raise ValueError(f"unknown algorithm: {algorithm} (weighted / mopso / epsilon)")
         alpha = float(alpha)
         if not (0 <= alpha <= 1):
             raise ValueError("alpha (particle weight) must be in [0,1]")
 
-        best_raw, best_size, best_energy, pareto = self._optimize(
-            algorithm, alpha, target_size, int(max_iter), int(num_particles),
-        )
+        if algorithm == "epsilon":
+            best_raw, best_size, best_energy, pareto = self._optimize_epsilon(
+                alpha, float(target_size), tolerance, int(max_iter),
+            )
+        else:
+            best_raw, best_size, best_energy, pareto = self._optimize(
+                algorithm, alpha, target_size, int(max_iter), int(num_particles),
+            )
         best_raw = best_raw.tolist()
         log.info("寻优完成 | algorithm=%s alpha=%.2f target_size=%s | 预测粒径=%.4f 预测能耗=%.4f | 前沿解=%s",
                  algorithm, alpha, target_size, best_size, best_energy,
@@ -296,14 +433,15 @@ def _crowding_prune(archive, max_size):
 
 
 def optimize(model_id, algorithm, alpha, target_size, max_iter=200,
-             num_particles=100, param_configs=None):
+             num_particles=100, param_configs=None, tolerance=None):
     """执行寻优，返回结构见 ParamSolver.solve()"""
-    log.info("寻优开始 | model_id=%s algorithm=%s alpha=%s target_size=%s max_iter=%s num_particles=%s | 参数配置=%s",
-             model_id, algorithm, alpha, target_size, max_iter, num_particles, param_configs)
+    log.info("寻优开始 | model_id=%s algorithm=%s alpha=%s target_size=%s max_iter=%s num_particles=%s tolerance=%s | 参数配置=%s",
+             model_id, algorithm, alpha, target_size, max_iter, num_particles, tolerance,
+             param_configs)
     bundle = RunBundle(model_id)
     solver = ParamSolver(bundle, param_configs or [])
     log.info("特征边界已生成 | 特征=%s lb=%s ub=%s", solver.feature_keys,
              solver.lb.tolist(), solver.ub.tolist())
-    result = solver.solve(algorithm, alpha, target_size, max_iter, num_particles)
+    result = solver.solve(algorithm, alpha, target_size, max_iter, num_particles, tolerance)
     result["model_id"] = model_id
     return result
