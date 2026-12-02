@@ -40,7 +40,8 @@ INT_FEATURE_KEYS = {"gun_count"}  # 离散特征（喷枪数量取整）
 
 # ε-约束法（epsilon）参数
 DELTA_RATIOS = (0.01, 0.02, 0.03, 0.04)  # 粒径容差 = target * ratio
-SQP_STARTS = 8                            # 确定性多起点个数（Sobol 低差异序列）
+SQP_SCREEN = 1024                         # 确定性全局筛选点数（Sobol）
+SQP_STARTS = 8                            # 局部精修起点个数
 
 
 def _round_int_feature(x, keys):
@@ -261,26 +262,40 @@ class ParamSolver:
             return x, float(s[0]), float(e[0]), None
 
         lb_f, ub_f = self.lb[free], self.ub[free]
+        span = np.maximum(ub_f - lb_f, 1e-12)
         idx = np.where(free)[0]
 
-        def to_full(z):
-            x = self.fixed_val.copy() if self.fixed.any() else np.zeros(self.n_features)
-            x[idx] = z
+        # 基准向量: 锁定项取锁定值，上下界相等的离散项取边界值，其余由 u 覆盖
+        base = np.where(self.fixed, self.fixed_val, self.lb).astype(float)
+
+        # 归一化到 [0,1] 空间求解：原始变量量纲差异极大(0.03~40)，
+        # 直接对原值做数值差分会因步长与尺度失配导致梯度失真、SLSQP 停滞
+        def to_full(u):
+            x = base.copy()
+            x[idx] = lb_f + np.clip(u, 0.0, 1.0) * span
             return x
 
-        def predict(z):
-            s, e = self._predict_batch(to_full(z).reshape(1, -1))
+        def predict_x(x):
+            s, e = self._predict_batch(np.asarray(x).reshape(1, -1))
             return float(s[0]), float(e[0])
 
-        # 确定性多起点: Sobol 序列 + 区间中点
+        def predict(u):
+            return predict_x(to_full(u))
+
+        # 确定性全局筛选: Sobol 撒点后按预测能耗排序，取最优的若干个作为局部精修起点
         try:
             sob = qmc.Sobol(d=len(idx), scramble=False)
-            starts = lb_f + sob.random(SQP_STARTS) * (ub_f - lb_f)
+            grid = sob.random(SQP_SCREEN)
         except Exception:  # 极端情况下退化为均匀网格
-            starts = np.linspace(lb_f, ub_f, SQP_STARTS)
-        starts = np.vstack([starts, (lb_f + ub_f) / 2.0])
+            grid = np.linspace(0.0, 1.0, SQP_SCREEN).reshape(-1, len(idx))
+        Xg = np.array([to_full(u) for u in grid])
+        _, eg = self._predict_batch(Xg)
+        starts = grid[np.argsort(eg)[:SQP_STARTS]]
+        starts = np.vstack([starts, np.full((1, len(idx)), 0.5)])
 
-        energy_obj = lambda z: predict(z)[1]
+        obj_bounds = [(0.0, 1.0)] * len(idx)
+        opts = {"maxiter": int(max_iter), "ftol": 1e-10, "eps": 1e-4}
+        energy_obj = lambda u: predict(u)[1]
 
         if tolerance is not None:
             deltas = [float(tolerance)]
@@ -290,72 +305,71 @@ class ParamSolver:
         solutions = []
         for delta in deltas:
             cons = [
-                {"type": "ineq", "fun": lambda z, d=delta: predict(z)[0] - (target_size - d)},
-                {"type": "ineq", "fun": lambda z, d=delta: (target_size + d) - predict(z)[0]},
+                {"type": "ineq", "fun": lambda u, d=delta: predict(u)[0] - (target_size - d)},
+                {"type": "ineq", "fun": lambda u, d=delta: (target_size + d) - predict(u)[0]},
             ]
             best = None
-            for z0 in starts:
+            for u0 in starts:
                 res = minimize(
-                    energy_obj, z0, method="SLSQP",
-                    bounds=list(zip(lb_f, ub_f)), constraints=cons,
-                    options={"maxiter": int(max_iter), "ftol": 1e-9},
+                    energy_obj, u0, method="SLSQP",
+                    bounds=obj_bounds, constraints=cons, options=opts,
                 )
                 if not res.success:
                     continue
-                z = res.x
-                s, e = predict(z)
+                s, e = predict(res.x)
                 # 取整后复核约束，避免整数参数把解推出容差
-                z_snap = self._snap(to_full(z))[idx]
-                s2, e2 = predict(z_snap)
+                x_snap = self._snap(to_full(res.x))
+                s2, e2 = predict_x(x_snap)
                 if abs(s2 - target_size) <= delta + 1e-6 and e2 <= e + 1e-6:
-                    z, s, e = z_snap, s2, e2
-                if abs(s - target_size) > delta + 1e-6:
+                    xk, sk, ek = x_snap, s2, e2
+                else:
+                    xk, sk, ek = to_full(res.x), s, e
+                if abs(sk - target_size) > delta + 1e-6:
                     continue
-                if best is None or e < best[2]:
-                    best = (z.copy(), s, e)
+                if best is None or ek < best[2]:
+                    best = (np.asarray(xk, dtype=float).copy(), sk, ek)
             if best is not None:
                 solutions.append(best)
 
         # 全部不可行时，退化为光滑加权目标（保证有输出）
         if not solutions:
-            s0 = np.array([predict(z)[0] for z in starts])
-            e0 = np.array([predict(z)[1] for z in starts])
+            s0 = np.array([predict(u)[0] for u in starts])
+            e0 = np.array([predict(u)[1] for u in starts])
             e_lo, e_hi = e0.min(), e0.max()
             span_e = e_hi - e_lo + EPS
 
-            def fallback(z):
-                s, e = predict(z)
+            def fallback(u):
+                s, e = predict(u)
                 return (alpha * abs(s - target_size) / max(abs(target_size), EPS)
                         + (1 - alpha) * (e - e_lo) / span_e)
 
             best = None
-            for z0 in starts:
-                res = minimize(fallback, z0, method="SLSQP",
-                               bounds=list(zip(lb_f, ub_f)),
-                               options={"maxiter": int(max_iter), "ftol": 1e-9})
+            for u0 in starts:
+                res = minimize(fallback, u0, method="SLSQP",
+                               bounds=obj_bounds, options=opts)
                 if best is None or res.fun < best[0]:
                     best = (res.fun, res.x)
-            z = self._snap(to_full(best[1]))[idx]
-            s, e = predict(z)
-            solutions.append((z, s, e))
+            x_full = self._snap(to_full(best[1]))
+            s, e = predict_x(x_full)
+            solutions.append((x_full, s, e))
 
         # 组装前沿（结构与其他算法一致，相同解去重）
         front = []
         records = []
         seen = set()
-        for z, s, e in solutions:
-            x_full = self._snap(to_full(z))
+        for x_raw, _, _ in solutions:
+            x_full = self._snap(np.asarray(x_raw, dtype=float))
             key = tuple(np.round(x_full, 4))
             if key in seen:
                 continue
             seen.add(key)
-            s2, e2 = self._predict_batch(x_full.reshape(1, -1))
-            records.append((x_full, float(s2[0]), float(e2[0])))
+            s2, e2 = predict_x(x_full)
+            records.append((x_full, s2, e2))
             front.append({
                 "optimized_parameters": x_full.tolist(),
-                "particle_size_um": round(float(s2[0]), 4),
-                "energy_consumption": round(float(e2[0]), 4),
-                "size_error": round(abs(float(s2[0]) - target_size), 4),
+                "particle_size_um": round(float(s2), 4),
+                "energy_consumption": round(float(e2), 4),
+                "size_error": round(abs(float(s2) - target_size), 4),
             })
 
         # 按 alpha 从候选中挑推荐解（与 MOPSO 同一规则）
